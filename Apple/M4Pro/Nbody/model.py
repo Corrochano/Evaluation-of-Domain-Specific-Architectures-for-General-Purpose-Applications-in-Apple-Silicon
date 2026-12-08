@@ -48,10 +48,8 @@ class NBodyStep(nn.Module):
     ):
         pos_c = pos - pos.mean(dim=0, keepdim=True)
         vel_c = vel - vel.mean(dim=0, keepdim=True)
-        scale = torch.clamp(
-            pos_c.abs().amax() / self.range_target,
-            min=1e-3,
-        )
+        max_abs_pos = pos_c.abs().reshape(-1).amax(dim=0)
+        scale = torch.clamp(max_abs_pos / self.range_target, min=1e-3)
         ps = pos_c / scale
         vs = vel_c / scale
 
