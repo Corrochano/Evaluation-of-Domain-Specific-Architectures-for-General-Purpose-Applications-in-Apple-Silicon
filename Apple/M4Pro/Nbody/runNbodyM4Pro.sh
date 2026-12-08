@@ -8,6 +8,7 @@ cd "$script_dir"
 python="${PYTHON:-python3}"
 sizes="${SIZES:-256 512 1024 2048 4096 8192 12288 14336 16384}"
 steps="${STEPS:-100}"
+runtimes="${RUNS:-1}"
 device="${DEVICE:-all}"
 model_dir="${MODEL_DIR:-ML_models}"
 validate="${VALIDATE:-0}"
@@ -15,6 +16,10 @@ powermetrics_dir="${POWERMETRICS_DIR:-powermetrics}"
 
 if [[ ! "$steps" =~ ^[1-9][0-9]*$ ]]; then
     printf 'STEPS must be a positive integer.\n' >&2
+    exit 2
+fi
+if [[ ! "$runtimes" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'RUNS must be a positive integer.\n' >&2
     exit 2
 fi
 
@@ -106,6 +111,7 @@ run_with_powermetrics() {
     "$python" "$script_dir/infer_apple.py" \
         --n_bodies "$n_bodies" \
         --steps "$steps" \
+        --runtimes "$runtimes" \
         --device "$run_device" \
         --model_dir "$model_dir" || status=$?
 
@@ -141,8 +147,8 @@ for n_bodies in "${n_bodies_list[@]}"; do
     fi
 
     for run_device in "${devices[@]}"; do
-        printf '\n[INFO] Running N-Body (%s bodies, %s steps, device: %s)\n' \
-            "$n_bodies" "$steps" "$run_device"
+        printf '\n[INFO] Running N-Body (%s bodies, %s steps, %s runs, device: %s)\n' \
+            "$n_bodies" "$steps" "$runtimes" "$run_device"
         run_with_powermetrics "$n_bodies" "$run_device"
     done
 done

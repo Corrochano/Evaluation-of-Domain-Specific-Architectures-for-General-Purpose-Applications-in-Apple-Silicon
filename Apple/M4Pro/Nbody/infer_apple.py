@@ -44,9 +44,44 @@ def _sync(device_name: str):
         torch.mps.synchronize()
 
 
+def _report_timing(
+    n_bodies: int,
+    steps: int,
+    runtimes: int,
+    datatype: str,
+    device_name: str,
+    run_times: list[float],
+):
+    mean_time_s = sum(run_times) / runtimes
+    best_time_s = min(run_times)
+    mean_step_ms = mean_time_s / steps * 1000
+    best_step_ms = best_time_s / steps * 1000
+    throughput = n_bodies / mean_step_ms * 1000 / 1e6
+
+    print(f"[{device_name}] Mean time ({steps} steps): {mean_time_s:.6f} s")
+    print(f"[{device_name}] Best time ({steps} steps): {best_time_s:.6f} s")
+    print(f"[{device_name}] Mean step time: {mean_step_ms:.3f} ms")
+    print(f"[{device_name}] Best step time: {best_step_ms:.3f} ms")
+    print(f"[{device_name}] Throughput: {throughput:.2f} M-particle-steps/s")
+
+    results_path = f"nbody_{n_bodies}_{device_name}.csv"
+    with open(results_path, "a", encoding="utf-8") as results_file:
+        if results_file.tell() == 0:
+            results_file.write(
+                "datatype;steps;runtimes;MeanTime_s;BestTime_s;"
+                "MeanStepTime_ms;BestStepTime_ms\n"
+            )
+        results_file.write(
+            f"{datatype};{steps};{runtimes};{mean_time_s:.6f};"
+            f"{best_time_s:.6f};{mean_step_ms:.6f};{best_step_ms:.6f}\n"
+        )
+    print(f"[{device_name}] Timing results appended to {results_path}")
+
+
 def run_torch(
     n_bodies: int,
     steps: int,
+    runtimes: int,
     model_path: str,
     device_name: str,
 ):
@@ -67,29 +102,36 @@ def run_torch(
             "using the parameter-free model."
         )
     model = model.to(device=device, dtype=dtype).eval()
-    pos, vel, mass, dt = _make_state(n_bodies, device, dtype)
+    mass = torch.ones(n_bodies, 1, device=device, dtype=dtype)
+    dt = torch.tensor([DT], device=device, dtype=dtype)
+    warmup_pos, warmup_vel, _, _ = _make_state(n_bodies, device, dtype)
 
     with torch.inference_mode():
         for _ in range(WARMUP_STEPS):
-            model(pos, vel, mass, dt)
+            model(warmup_pos, warmup_vel, mass, dt)
     _sync(device_name)
 
-    start = time.perf_counter()
+    run_times = []
     with torch.inference_mode():
-        for _ in range(steps):
-            pos, vel = model(pos, vel, mass, dt)
-    _sync(device_name)
-    elapsed = time.perf_counter() - start
+        for _ in range(runtimes):
+            pos, vel, _, _ = _make_state(n_bodies, device, dtype)
+            start = time.perf_counter()
+            for _ in range(steps):
+                pos, vel = model(pos, vel, mass, dt)
+            _sync(device_name)
+            run_times.append(time.perf_counter() - start)
 
-    avg_step_ms = elapsed / steps * 1000
-    throughput = n_bodies / avg_step_ms * 1000 / 1e6
-    print(
-        f"[{label}] Mean step time: {avg_step_ms:.3f} ms "
-        f"({throughput:.2f} M-particle-steps/s)"
+    _report_timing(
+        n_bodies,
+        steps,
+        runtimes,
+        "fp32" if device_name == "cpu" else "fp16",
+        "cpu" if device_name == "cpu" else "gpu",
+        run_times,
     )
 
 
-def run_ane(n_bodies: int, steps: int, model_dir: str):
+def run_ane(n_bodies: int, steps: int, runtimes: int, model_dir: str):
     try:
         import coremltools as ct
     except ImportError as exc:
@@ -110,29 +152,38 @@ def run_ane(n_bodies: int, steps: int, model_dir: str):
         model_path,
         compute_units=ct.ComputeUnit.CPU_AND_NE,
     )
-    generator = np.random.default_rng(42)
-    inputs = {
-        "pos": generator.standard_normal((n_bodies, 3)).astype(np.float32),
-        "vel": np.zeros((n_bodies, 3), dtype=np.float32),
-        "mass": np.ones((n_bodies, 1), dtype=np.float32),
-        "dt": np.array([DT], dtype=np.float32),
-    }
+    def make_inputs():
+        generator = np.random.default_rng(42)
+        return {
+            "pos": generator.standard_normal((n_bodies, 3)).astype(np.float32),
+            "vel": np.zeros((n_bodies, 3), dtype=np.float32),
+            "mass": np.ones((n_bodies, 1), dtype=np.float32),
+            "dt": np.array([DT], dtype=np.float32),
+        }
 
+    warmup_inputs = make_inputs()
     for _ in range(WARMUP_STEPS):
-        mlmodel.predict(inputs)
+        outputs = mlmodel.predict(warmup_inputs)
+        warmup_inputs["pos"] = outputs["new_pos"]
+        warmup_inputs["vel"] = outputs["new_vel"]
 
-    start = time.perf_counter()
-    for _ in range(steps):
-        outputs = mlmodel.predict(inputs)
-        inputs["pos"] = outputs["new_pos"]
-        inputs["vel"] = outputs["new_vel"]
-    elapsed = time.perf_counter() - start
+    run_times = []
+    for _ in range(runtimes):
+        inputs = make_inputs()
+        start = time.perf_counter()
+        for _ in range(steps):
+            outputs = mlmodel.predict(inputs)
+            inputs["pos"] = outputs["new_pos"]
+            inputs["vel"] = outputs["new_vel"]
+        run_times.append(time.perf_counter() - start)
 
-    avg_step_ms = elapsed / steps * 1000
-    throughput = n_bodies / avg_step_ms * 1000 / 1e6
-    print(
-        f"[Apple Neural Engine] Mean step time: {avg_step_ms:.3f} ms "
-        f"({throughput:.2f} M-particle-steps/s)"
+    _report_timing(
+        n_bodies,
+        steps,
+        runtimes,
+        "fp16",
+        "ane",
+        run_times,
     )
 
 
@@ -149,6 +200,10 @@ def main():
         help="number of simulation steps",
     )
     parser.add_argument(
+        "-r", "--runtimes", type=int, default=1,
+        help="number of timed runs",
+    )
+    parser.add_argument(
         "-d", "--device", choices=("cpu", "gpu", "ane", "all"), default="all",
         help="execution device",
     )
@@ -157,24 +212,36 @@ def main():
         help="directory containing generated model files",
     )
     args = parser.parse_args()
-    if args.n_bodies <= 0 or args.steps <= 0:
-        parser.error("n_bodies and steps must be positive")
+    if args.n_bodies <= 0 or args.steps <= 0 or args.runtimes <= 0:
+        parser.error("n_bodies, steps, and runtimes must be positive")
 
     weights_path = os.path.join(
         args.model_dir,
         f"nbody_weights_{args.n_bodies}.pt",
     )
     if args.device in ("cpu", "all"):
-        run_torch(args.n_bodies, args.steps, weights_path, "cpu")
+        run_torch(
+            args.n_bodies,
+            args.steps,
+            args.runtimes,
+            weights_path,
+            "cpu",
+        )
 
     if args.device in ("gpu", "all"):
         if not torch.backends.mps.is_available():
             print("\n[Apple GPU] MPS is unavailable; skipping.")
         else:
-            run_torch(args.n_bodies, args.steps, weights_path, "mps")
+            run_torch(
+                args.n_bodies,
+                args.steps,
+                args.runtimes,
+                weights_path,
+                "mps",
+            )
 
     if args.device in ("ane", "all"):
-        run_ane(args.n_bodies, args.steps, args.model_dir)
+        run_ane(args.n_bodies, args.steps, args.runtimes, args.model_dir)
 
 
 if __name__ == "__main__":
