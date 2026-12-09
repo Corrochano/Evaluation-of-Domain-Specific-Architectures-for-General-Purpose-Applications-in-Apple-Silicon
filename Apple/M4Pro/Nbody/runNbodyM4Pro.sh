@@ -12,7 +12,10 @@ runtimes="${RUNS:-1}"
 device="${DEVICE:-all}"
 model_dir="${MODEL_DIR:-ML_models}"
 validate="${VALIDATE:-0}"
-powermetrics_dir="${POWERMETRICS_DIR:-powermetrics}"
+results_dir="${RESULTS_DIR:-$script_dir}"
+powermetrics_dir="${POWERMETRICS_DIR:-$results_dir/powermetrics}"
+cpu_dtypes="${CPU_DTYPES:-fp32 fp16}"
+gpu_dtypes="${GPU_DTYPES:-fp16 fp32}"
 
 if [[ ! "$steps" =~ ^[1-9][0-9]*$ ]]; then
     printf 'STEPS must be a positive integer.\n' >&2
@@ -36,6 +39,30 @@ if [[ "$validate" != 0 && "$validate" != 1 ]]; then
     exit 2
 fi
 
+read -r -a cpu_dtype_list <<< "$cpu_dtypes"
+read -r -a gpu_dtype_list <<< "$gpu_dtypes"
+validate_dtypes() {
+    local setting="$1"
+    shift
+    if (( $# == 0 )); then
+        printf '%s must contain at least one precision.\n' "$setting" >&2
+        exit 2
+    fi
+    for dtype in "$@"; do
+        if [[ "$dtype" != fp16 && "$dtype" != fp32 ]]; then
+            printf '%s values must be fp16 or fp32 (got "%s").\n' \
+                "$setting" "$dtype" >&2
+            exit 2
+        fi
+    done
+}
+if [[ "$device" == cpu || "$device" == all ]]; then
+    validate_dtypes CPU_DTYPES "${cpu_dtype_list[@]}"
+fi
+if [[ "$device" == gpu || "$device" == all ]]; then
+    validate_dtypes GPU_DTYPES "${gpu_dtype_list[@]}"
+fi
+
 if [[ "$device" == all ]]; then
     devices=(cpu gpu ane)
 else
@@ -56,6 +83,7 @@ for n_bodies in "${n_bodies_list[@]}"; do
 done
 
 mkdir -p "$model_dir"
+mkdir -p "$results_dir"
 mkdir -p "$powermetrics_dir"
 
 if ! command -v sudo >/dev/null 2>&1; then
@@ -83,7 +111,8 @@ trap 'exit 143' TERM
 run_with_powermetrics() {
     local n_bodies="$1"
     local run_device="$2"
-    local metrics_file="$powermetrics_dir/nbody_${n_bodies}_${run_device}.txt"
+    local run_dtype="$3"
+    local metrics_file="$powermetrics_dir/nbody_${n_bodies}_${run_device}_${run_dtype}.txt"
     local status=0
 
     printf '[INFO] Recording powermetrics to %s\n' "$metrics_file"
@@ -108,12 +137,19 @@ run_with_powermetrics() {
         return 1
     fi
 
-    "$python" "$script_dir/infer_apple.py" \
-        --n_bodies "$n_bodies" \
-        --steps "$steps" \
-        --runtimes "$runtimes" \
-        --device "$run_device" \
-        --model_dir "$model_dir" || status=$?
+    local infer_args=(
+        "$script_dir/infer_apple.py"
+        --n_bodies "$n_bodies"
+        --steps "$steps"
+        --runtimes "$runtimes"
+        --device "$run_device"
+        --model_dir "$model_dir"
+        --results_dir "$results_dir"
+    )
+    if [[ "$run_device" != ane ]]; then
+        infer_args+=(--dtype "$run_dtype")
+    fi
+    "$python" "${infer_args[@]}" || status=$?
 
     stop_powermetrics
     return "$status"
@@ -147,9 +183,16 @@ for n_bodies in "${n_bodies_list[@]}"; do
     fi
 
     for run_device in "${devices[@]}"; do
-        printf '\n[INFO] Running N-Body (%s bodies, %s steps, %s runs, device: %s)\n' \
-            "$n_bodies" "$steps" "$runtimes" "$run_device"
-        run_with_powermetrics "$n_bodies" "$run_device"
+        case "$run_device" in
+            cpu) run_dtypes=("${cpu_dtype_list[@]}") ;;
+            gpu) run_dtypes=("${gpu_dtype_list[@]}") ;;
+            ane) run_dtypes=(fp16) ;;
+        esac
+        for run_dtype in "${run_dtypes[@]}"; do
+            printf '\n[INFO] Running N-Body (%s bodies, %s steps, %s runs, device: %s, precision: %s)\n' \
+                "$n_bodies" "$steps" "$runtimes" "$run_device" "$run_dtype"
+            run_with_powermetrics "$n_bodies" "$run_device" "$run_dtype"
+        done
     done
 done
 
