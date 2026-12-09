@@ -137,7 +137,7 @@ def run_torch(
         n_bodies,
         steps,
         runtimes,
-        "fp32" if device_name == "cpu" else "fp16",
+        datatype,
         "cpu" if device_name == "cpu" else "gpu",
         run_times,
         results_dir,
