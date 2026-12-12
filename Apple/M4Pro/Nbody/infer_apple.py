@@ -70,7 +70,13 @@ def run_coreml(
     model_dir: str,
     device_name: str,
     results_dir: str = ".",
+    datatype: str = "fp16",
 ):
+    if datatype not in ("fp16", "fp32"):
+        raise ValueError(f"Unsupported datatype: {datatype}")
+    if datatype == "fp32" and device_name not in ("cpu", "gpu"):
+        raise ValueError("FP32 Core ML inference is supported for CPU and GPU.")
+
     try:
         import coremltools as ct
     except ImportError as exc:
@@ -79,11 +85,15 @@ def run_coreml(
             "'pip install coremltools'."
         ) from exc
 
-    model_path = os.path.join(model_dir, f"nbody_coreml_{n_bodies}.mlpackage")
+    model_path = os.path.join(
+        model_dir,
+        f"nbody_coreml_{n_bodies}_{datatype}.mlpackage",
+    )
     if not os.path.exists(model_path):
         raise FileNotFoundError(
             f"Core ML model not found at '{model_path}'. Generate it with "
-            f"'python convert_coreml.py -n {n_bodies} -m {model_dir}'."
+            f"'python convert_coreml.py -n {n_bodies} -m {model_dir} "
+            f"--dtype {datatype}'."
         )
 
     compute_units = {
@@ -99,7 +109,10 @@ def run_coreml(
         "all": "Core ML ALL",
     }
 
-    print(f"\n--- [{device_labels[device_name]}] N={n_bodies}, {steps} steps ---")
+    print(
+        f"\n--- [{device_labels[device_name]} {datatype.upper()}] "
+        f"N={n_bodies}, {steps} steps ---"
+    )
     mlmodel = ct.models.MLModel(
         model_path,
         compute_units=compute_units,
@@ -133,7 +146,7 @@ def run_coreml(
         n_bodies,
         steps,
         runtimes,
-        "fp16",
+        datatype,
         f"coreml_{device_name}",
         run_times,
         results_dir,
@@ -164,6 +177,12 @@ def main():
         ),
     )
     parser.add_argument(
+        "--dtype",
+        choices=("fp16", "fp32"),
+        default="fp16",
+        help="Core ML compute precision (FP32 is available for CPU and GPU)",
+    )
+    parser.add_argument(
         "-m", "--model_dir", default="ML_models",
         help="directory containing generated model files",
     )
@@ -175,6 +194,8 @@ def main():
     args = parser.parse_args()
     if args.n_bodies <= 0 or args.steps <= 0 or args.runtimes <= 0:
         parser.error("n_bodies, steps, and runtimes must be positive")
+    if args.dtype == "fp32" and args.device not in ("cpu", "gpu"):
+        parser.error("--dtype fp32 is supported only with --device cpu or gpu")
     run_coreml(
         args.n_bodies,
         args.steps,
@@ -182,6 +203,7 @@ def main():
         args.model_dir,
         args.device,
         args.results_dir,
+        args.dtype,
     )
 
 

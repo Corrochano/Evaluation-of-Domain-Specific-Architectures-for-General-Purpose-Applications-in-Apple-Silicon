@@ -22,9 +22,20 @@ import numpy as np
 import torch
 
 
-def convert(n_bodies: int, model_dir: str, validate: bool = False):
+def convert(
+    n_bodies: int,
+    model_dir: str,
+    validate: bool = False,
+    datatype: str = "fp16",
+):
     if n_bodies <= 0:
         raise ValueError("n_bodies must be greater than zero")
+    precisions = {
+        "fp16": ct.precision.FLOAT16,
+        "fp32": ct.precision.FLOAT32,
+    }
+    if datatype not in precisions:
+        raise ValueError(f"Unsupported datatype: {datatype}")
 
     traced_path = os.path.join(model_dir, f"nbody_traced_{n_bodies}.ptc")
     if not os.path.isfile(traced_path):
@@ -49,12 +60,12 @@ def convert(n_bodies: int, model_dir: str, validate: bool = False):
         inputs=inputs,
         outputs=outputs,
         minimum_deployment_target=ct.target.macOS13,
-        compute_precision=ct.precision.FLOAT16,
+        compute_precision=precisions[datatype],
     )
 
     output_path = os.path.join(
         model_dir,
-        f"nbody_coreml_{n_bodies}.mlpackage",
+        f"nbody_coreml_{n_bodies}_{datatype}.mlpackage",
     )
     coreml_model.save(output_path)
     print(f"[CORE ML] Saved model to: {output_path}")
@@ -76,7 +87,7 @@ def convert(n_bodies: int, model_dir: str, validate: bool = False):
             )
         mlmodel = ct.models.MLModel(
             output_path,
-            compute_units=ct.ComputeUnit.ALL,
+            compute_units=ct.ComputeUnit.CPU_ONLY,
         )
         actual = mlmodel.predict(example_inputs)
         for name, reference in zip(("new_pos", "new_vel"), expected):
@@ -103,8 +114,14 @@ if __name__ == "__main__":
         help="directory containing the traced model and package output",
     )
     parser.add_argument(
+        "--dtype",
+        choices=("fp16", "fp32"),
+        default="fp16",
+        help="Core ML compute precision (default: fp16)",
+    )
+    parser.add_argument(
         "--validate", action="store_true",
         help="compare Core ML output against the PyTorch graph",
     )
     args = parser.parse_args()
-    convert(args.n_bodies, args.model_dir, args.validate)
+    convert(args.n_bodies, args.model_dir, args.validate, args.dtype)
