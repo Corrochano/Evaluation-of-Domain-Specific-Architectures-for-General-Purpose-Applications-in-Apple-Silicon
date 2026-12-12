@@ -17,32 +17,11 @@ limitations under the License.
 import argparse
 import os
 import time
-from typing import Optional
 
 import numpy as np
-import torch
-
-from model import create_nbody_model
 
 DT = 0.01
 WARMUP_STEPS = 5
-
-
-def _make_state(n_bodies: int, device: torch.device, dtype: torch.dtype):
-    generator = torch.Generator().manual_seed(42)
-    pos = torch.randn(n_bodies, 3, generator=generator).to(
-        device=device,
-        dtype=dtype,
-    )
-    vel = torch.zeros(n_bodies, 3, device=device, dtype=dtype)
-    mass = torch.ones(n_bodies, 1, device=device, dtype=dtype)
-    dt = torch.tensor([DT], device=device, dtype=dtype)
-    return pos, vel, mass, dt
-
-
-def _sync(device_name: str):
-    if device_name == "mps":
-        torch.mps.synchronize()
 
 
 def _report_timing(
@@ -84,71 +63,12 @@ def _report_timing(
     print(f"[{device_name}] Timing results appended to {results_path}")
 
 
-def run_torch(
-    n_bodies: int,
-    steps: int,
-    runtimes: int,
-    model_path: str,
-    device_name: str,
-    datatype: Optional[str] = None,
-    results_dir: str = ".",
-):
-    device = torch.device(device_name)
-    if datatype is None:
-        datatype = "fp32" if device_name == "cpu" else "fp16"
-    torch_dtypes = {"fp16": torch.float16, "fp32": torch.float32}
-    dtype = torch_dtypes[datatype]
-    device_label = "Apple CPU" if device_name == "cpu" else "Apple GPU (MPS)"
-    label = f"{device_label} {datatype.upper()}"
-    print(f"\n--- [{label}] N={n_bodies}, {steps} steps ---")
-
-    model = create_nbody_model()
-    if os.path.isfile(model_path):
-        model.load_state_dict(
-            torch.load(model_path, map_location="cpu", weights_only=True)
-        )
-        print(f"[{label}] Loaded weights from '{model_path}'")
-    else:
-        print(
-            f"[{label}] Weights not found at '{model_path}'; "
-            "using the parameter-free model."
-        )
-    model = model.to(device=device, dtype=dtype).eval()
-    mass = torch.ones(n_bodies, 1, device=device, dtype=dtype)
-    dt = torch.tensor([DT], device=device, dtype=dtype)
-    warmup_pos, warmup_vel, _, _ = _make_state(n_bodies, device, dtype)
-
-    with torch.inference_mode():
-        for _ in range(WARMUP_STEPS):
-            model(warmup_pos, warmup_vel, mass, dt)
-    _sync(device_name)
-
-    run_times = []
-    with torch.inference_mode():
-        for _ in range(runtimes):
-            pos, vel, _, _ = _make_state(n_bodies, device, dtype)
-            start = time.perf_counter()
-            for _ in range(steps):
-                pos, vel = model(pos, vel, mass, dt)
-            _sync(device_name)
-            run_times.append(time.perf_counter() - start)
-
-    _report_timing(
-        n_bodies,
-        steps,
-        runtimes,
-        datatype,
-        "cpu" if device_name == "cpu" else "gpu",
-        run_times,
-        results_dir,
-    )
-
-
-def run_ane(
+def run_coreml(
     n_bodies: int,
     steps: int,
     runtimes: int,
     model_dir: str,
+    device_name: str,
     results_dir: str = ".",
 ):
     try:
@@ -166,10 +86,23 @@ def run_ane(
             f"'python convert_coreml.py -n {n_bodies} -m {model_dir}'."
         )
 
-    print(f"\n--- [Apple Neural Engine] N={n_bodies}, {steps} steps ---")
+    compute_units = {
+        "cpu": ct.ComputeUnit.CPU_ONLY,
+        "gpu": ct.ComputeUnit.CPU_AND_GPU,
+        "ane": ct.ComputeUnit.CPU_AND_NE,
+        "all": ct.ComputeUnit.ALL,
+    }[device_name]
+    device_labels = {
+        "cpu": "Core ML CPU",
+        "gpu": "Core ML CPU+GPU",
+        "ane": "Core ML CPU+ANE",
+        "all": "Core ML ALL",
+    }
+
+    print(f"\n--- [{device_labels[device_name]}] N={n_bodies}, {steps} steps ---")
     mlmodel = ct.models.MLModel(
         model_path,
-        compute_units=ct.ComputeUnit.CPU_AND_NE,
+        compute_units=compute_units,
     )
     def make_inputs():
         generator = np.random.default_rng(42)
@@ -201,7 +134,7 @@ def run_ane(
         steps,
         runtimes,
         "fp16",
-        "ane",
+        f"coreml_{device_name}",
         run_times,
         results_dir,
     )
@@ -209,7 +142,7 @@ def run_ane(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Run N-Body on Apple CPU, GPU (MPS), or Neural Engine."
+        description="Run N-Body using Core ML on Apple compute units."
     )
     parser.add_argument(
         "-n", "--n_bodies", type=int, default=4096,
@@ -225,15 +158,9 @@ def main():
     )
     parser.add_argument(
         "-d", "--device", choices=("cpu", "gpu", "ane", "all"), default="all",
-        help="execution device",
-    )
-    parser.add_argument(
-        "--dtype",
-        choices=("fp16", "fp32"),
-        default=None,
         help=(
-            "precision for CPU/GPU runs (default: FP32 on CPU, FP16 on GPU; "
-            "ANE always uses FP16)"
+            "Core ML compute units: CPU only, CPU+GPU, CPU+ANE, or all "
+            "(default: all)"
         ),
     )
     parser.add_argument(
@@ -248,46 +175,14 @@ def main():
     args = parser.parse_args()
     if args.n_bodies <= 0 or args.steps <= 0 or args.runtimes <= 0:
         parser.error("n_bodies, steps, and runtimes must be positive")
-    if args.device == "ane" and args.dtype is not None:
-        parser.error("--dtype applies to CPU/GPU runs; ANE uses FP16")
-
-    weights_path = os.path.join(
+    run_coreml(
+        args.n_bodies,
+        args.steps,
+        args.runtimes,
         args.model_dir,
-        f"nbody_weights_{args.n_bodies}.pt",
+        args.device,
+        args.results_dir,
     )
-    if args.device in ("cpu", "all"):
-        run_torch(
-            args.n_bodies,
-            args.steps,
-            args.runtimes,
-            weights_path,
-            "cpu",
-            args.dtype,
-            args.results_dir,
-        )
-
-    if args.device in ("gpu", "all"):
-        if not torch.backends.mps.is_available():
-            print("\n[Apple GPU] MPS is unavailable; skipping.")
-        else:
-            run_torch(
-                args.n_bodies,
-                args.steps,
-                args.runtimes,
-                weights_path,
-                "mps",
-                args.dtype,
-                args.results_dir,
-            )
-
-    if args.device in ("ane", "all"):
-        run_ane(
-            args.n_bodies,
-            args.steps,
-            args.runtimes,
-            args.model_dir,
-            args.results_dir,
-        )
 
 
 if __name__ == "__main__":

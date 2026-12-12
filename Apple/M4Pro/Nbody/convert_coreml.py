@@ -76,7 +76,7 @@ def convert(n_bodies: int, model_dir: str, validate: bool = False):
             )
         mlmodel = ct.models.MLModel(
             output_path,
-            compute_units=ct.ComputeUnit.CPU_AND_NE,
+            compute_units=ct.ComputeUnit.ALL,
         )
         actual = mlmodel.predict(example_inputs)
         for name, reference in zip(("new_pos", "new_vel"), expected):
