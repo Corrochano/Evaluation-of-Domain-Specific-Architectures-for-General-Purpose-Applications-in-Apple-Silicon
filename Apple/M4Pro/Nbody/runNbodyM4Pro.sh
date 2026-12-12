@@ -38,7 +38,7 @@ if [[ "$validate" != 0 && "$validate" != 1 ]]; then
 fi
 
 if [[ "$device" == all ]]; then
-    devices=(all)
+    devices=(cpu gpu ane)
 else
     devices=("$device")
 fi
