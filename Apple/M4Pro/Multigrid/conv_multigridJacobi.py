@@ -139,6 +139,7 @@ class JacobiMachine(nn.Module):
             unmasked_output = F.conv2d(unmasked_input, kernel, padding=1)
 
             fine_solution = masked_output + unmasked_output
+            grids[level] = fine_solution
             
         # Final refinement on the finest grid        
         while len(grids) > 1:
