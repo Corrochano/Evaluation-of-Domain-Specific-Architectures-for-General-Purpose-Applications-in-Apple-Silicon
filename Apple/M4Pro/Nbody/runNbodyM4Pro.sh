@@ -159,7 +159,8 @@ for n_bodies in "${n_bodies_list[@]}"; do
         --n_bodies "$n_bodies" \
         --output_dir "$model_dir"
 
-    model_dtypes=()
+    need_fp16=false
+    need_fp32=false
     for run_device in "${devices[@]}"; do
         case "$run_device" in
             cpu) run_dtypes=("${cpu_dtype_list[@]}") ;;
@@ -167,12 +168,20 @@ for n_bodies in "${n_bodies_list[@]}"; do
             ane) run_dtypes=(fp16) ;;
         esac
         for run_dtype in "${run_dtypes[@]}"; do
-            case " ${model_dtypes[*]} " in
-                *" $run_dtype "*) ;;
-                *) model_dtypes+=("$run_dtype") ;;
-            esac
+            if [[ "$run_dtype" == fp16 ]]; then
+                need_fp16=true
+            else
+                need_fp32=true
+            fi
         done
     done
+    model_dtypes=()
+    if [[ "$need_fp16" == true ]]; then
+        model_dtypes+=(fp16)
+    fi
+    if [[ "$need_fp32" == true ]]; then
+        model_dtypes+=(fp32)
+    fi
     for model_dtype in "${model_dtypes[@]}"; do
         printf '\n[INFO] Converting N-Body model for Core ML (%s bodies, %s)\n' \
             "$n_bodies" "$model_dtype"
